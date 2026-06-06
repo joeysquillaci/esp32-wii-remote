@@ -1,16 +1,23 @@
-#include <Wire.h>
 #include <Adafruit_Sensor.h>
 #include <Adafruit_BNO055.h>
 #include <utility/imumaths.h>
 #include <HijelHID_BLEMouse.h>
 #include <math.h>
 
-Adafruit_BNO055 bno = Adafruit_BNO055(55, 0x29);
+Adafruit_BNO055 bno = Adafruit_BNO055(55, 0x28);
 HijelBLEMouse mouse("ESP32 Air Pointer", "Mohamad", 100);
 
 // ===== USER CONFIG =====
 const int SCREEN_WIDTH  = 3440;
 const int SCREEN_HEIGHT = 1440;
+
+// Tune these if cursor does not land at true center.
+// If it lands left of center, increase CENTER_X_SCALE.
+// If it lands right of center, decrease CENTER_X_SCALE.
+// If it lands above center, increase CENTER_Y_SCALE.
+// If it lands below center, decrease CENTER_Y_SCALE.
+const float CENTER_X_SCALE = 1.35f;
+const float CENTER_Y_SCALE = 1.35f;
 
 // ===== ORIENTATION OFFSETS =====
 float offsetYaw = 0.0f;
@@ -46,14 +53,14 @@ const float pitchDeadzoneDeg = 0.6f;
 const float followGain = 0.18f;
 const int maxMoveStep = 45;
 const float stopThreshold = 2.0f;
-
-// Calibration factor for macOS mouse scaling
 const float virtualMovementScale = 0.45f;
 
 // ===== TIMING =====
 const unsigned long updateMs = 3;
 unsigned long lastUpdate = 0;
 unsigned long lastPrint = 0;
+
+bool inputEnabled = false;
 
 // ===== HELPERS =====
 float wrapAngle180(float deg) {
@@ -80,37 +87,41 @@ float applyDeadzone(float value, float deadzone) {
 }
 
 float filterYaw(float newYaw) {
-  if (isnan(newYaw) || isinf(newYaw)) {
-    return lastValidYaw;
-  }
-
-  if (fabs(newYaw) > maxValidYawDeg) {
-    return lastValidYaw;
-  }
-
-  if (fabs(newYaw - lastValidYaw) > maxYawJumpDeg) {
-    return lastValidYaw;
-  }
+  if (isnan(newYaw) || isinf(newYaw)) return lastValidYaw;
+  if (fabs(newYaw) > maxValidYawDeg) return lastValidYaw;
+  if (fabs(newYaw - lastValidYaw) > maxYawJumpDeg) return lastValidYaw;
 
   lastValidYaw = newYaw;
   return newYaw;
 }
 
 float filterPitch(float newPitch) {
-  if (isnan(newPitch) || isinf(newPitch)) {
-    return lastValidPitch;
-  }
-
-  if (fabs(newPitch) > maxValidPitchDeg) {
-    return lastValidPitch;
-  }
-
-  if (fabs(newPitch - lastValidPitch) > maxPitchJumpDeg) {
-    return lastValidPitch;
-  }
+  if (isnan(newPitch) || isinf(newPitch)) return lastValidPitch;
+  if (fabs(newPitch) > maxValidPitchDeg) return lastValidPitch;
+  if (fabs(newPitch - lastValidPitch) > maxPitchJumpDeg) return lastValidPitch;
 
   lastValidPitch = newPitch;
   return newPitch;
+}
+
+void moveMouseCounts(int totalDx, int totalDy) {
+  while (totalDx != 0 || totalDy != 0) {
+    int stepX = 0;
+    int stepY = 0;
+
+    if (totalDx > 0) stepX = min(totalDx, 100);
+    if (totalDx < 0) stepX = max(totalDx, -100);
+
+    if (totalDy > 0) stepY = min(totalDy, 100);
+    if (totalDy < 0) stepY = max(totalDy, -100);
+
+    mouse.move(stepX, stepY);
+
+    totalDx -= stepX;
+    totalDy -= stepY;
+
+    delay(3);
+  }
 }
 
 // ===== HARD CURSOR CENTERING =====
@@ -120,44 +131,38 @@ void moveCursorToCenter() {
     return;
   }
 
+  inputEnabled = false;
+
   Serial.println("Centering cursor...");
 
-  // Move far up-left to force cursor into top-left corner
-  for (int i = 0; i < 120; i++) {
-    mouse.move(-100, -100);
-    delay(2);
-  }
+  // Overshoot hard into top-left corner.
+  // This should be much larger than your display so the cursor definitely hits 0,0.
+  moveMouseCounts(-12000, -12000);
+  delay(150);
 
-  int centerX = SCREEN_WIDTH / 2;
-  int centerY = SCREEN_HEIGHT / 2;
+  // Move from top-left to estimated screen center.
+  int centerXCounts = (int)lround((SCREEN_WIDTH / 2.0f) * CENTER_X_SCALE);
+  int centerYCounts = (int)lround((SCREEN_HEIGHT / 2.0f) * CENTER_Y_SCALE);
 
-  // Move right to center
-  while (centerX > 0) {
-    int step = min(centerX, 100);
-    mouse.move(step, 0);
-    centerX -= step;
-    delay(2);
-  }
-
-  // Move down to center
-  while (centerY > 0) {
-    int step = min(centerY, 100);
-    mouse.move(0, step);
-    centerY -= step;
-    delay(2);
-  }
+  moveMouseCounts(centerXCounts, centerYCounts);
+  delay(150);
 
   virtualX = 0.0f;
   virtualY = 0.0f;
+
+  inputEnabled = true;
 
   Serial.println("Cursor centered.");
 }
 
 // ===== RECENTER =====
 void recenterFromCurrent() {
+  inputEnabled = false;
+
   sensors_event_t event;
   bno.getEvent(&event);
 
+  // Sensor is set to zero here
   offsetYaw = event.orientation.x;
   offsetPitch = event.orientation.y;
   offsetRoll = event.orientation.z;
@@ -168,7 +173,10 @@ void recenterFromCurrent() {
   lastValidYaw = 0.0f;
   lastValidPitch = 0.0f;
 
+  // Cursor is physically moved to center before input is accepted again
   moveCursorToCenter();
+
+  lastUpdate = millis();
 
   Serial.println("Recenter complete.");
 }
@@ -209,6 +217,8 @@ void loop() {
     }
   }
 
+  if (!inputEnabled) return;
+
   if (millis() - lastUpdate < updateMs) {
     return;
   }
@@ -225,14 +235,12 @@ void loop() {
   float rawRelPitch = wrapAngle180(pitch - offsetPitch);
   float relRoll = wrapAngle180(roll - offsetRoll);
 
-  // Protection: hold last valid value if invalid/out of range/jump detected
   float relYaw = filterYaw(rawRelYaw);
   float relPitch = filterPitch(rawRelPitch);
 
   relYaw = applyDeadzone(relYaw, yawDeadzoneDeg);
   relPitch = applyDeadzone(relPitch, pitchDeadzoneDeg);
 
-  // Map angle → virtual target position
   float targetX = (relYaw / yawEdgeDeg) * virtualEdgeX;
   float targetY = (relPitch / pitchEdgeDeg) * virtualEdgeY;
 
